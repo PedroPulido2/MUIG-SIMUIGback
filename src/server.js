@@ -1,0 +1,66 @@
+require('dotenv').config();
+const path = require('path');
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+
+const authRoutes = require('./routes/authRoutes');
+const usuariosRoutes = require('./routes/usuariosRoutes');
+const trayectoriaRoutes = require('./routes/trayectoriaRoutes');
+const agendaRoutes = require('./routes/agendaRoutes');
+const aliadosRoutes = require('./routes/aliadosRoutes');
+const { query } = require('./config/db');
+
+const app = express();
+const PORT = Number(process.env.PORT || 4000);
+
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    contentSecurityPolicy: false,
+    frameguard: false,
+  })
+);
+app.use(
+  cors({
+    origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+    credentials: true,
+  })
+);
+app.use(morgan('dev'));
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Archivos estáticos locales (fotos subidas por los módulos CRUD)
+app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
+
+// Healthcheck
+app.get('/api/health', async (_req, res) => {
+  try {
+    await query('SELECT 1');
+    return res.json({ status: 'ok', database: 'connected' });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', database: 'disconnected', message: err.message });
+  }
+});
+
+// Rutas de la API
+app.use('/api/auth', authRoutes);
+app.use('/api/usuarios', usuariosRoutes);
+app.use('/api/trayectoria', trayectoriaRoutes);
+app.use('/api/agenda', agendaRoutes);
+app.use('/api/aliados', aliadosRoutes);
+
+// Manejo global de errores (incluyendo Multer)
+app.use((err, _req, res, _next) => {
+  console.error('Error no controlado:', err.message);
+  if (err.name === 'MulterError') {
+    return res.status(400).json({ error: `Error al subir archivo: ${err.message}` });
+  }
+  return res.status(400).json({ error: err.message || 'Error en la solicitud.' });
+});
+
+app.listen(PORT, () => {
+  console.log(`Servidor API MUIG & SIMUIG escuchando en http://localhost:${PORT}`);
+});
