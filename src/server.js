@@ -10,6 +10,7 @@ const usuariosRoutes = require('./routes/usuariosRoutes');
 const trayectoriaRoutes = require('./routes/trayectoriaRoutes');
 const agendaRoutes = require('./routes/agendaRoutes');
 const aliadosRoutes = require('./routes/aliadosRoutes');
+const logsRoutes = require('./routes/logsRoutes');
 const { query } = require('./config/db');
 const { streamDriveFile, getFilesystemDisk } = require('./services/storageService');
 
@@ -55,6 +56,7 @@ app.use('/api/usuarios', usuariosRoutes);
 app.use('/api/trayectoria', trayectoriaRoutes);
 app.use('/api/agenda', agendaRoutes);
 app.use('/api/aliados', aliadosRoutes);
+app.use('/api/logs', logsRoutes);
 
 // Manejo global de errores (incluyendo Multer)
 app.use((err, _req, res, _next) => {
