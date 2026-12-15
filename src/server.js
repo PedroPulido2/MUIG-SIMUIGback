@@ -11,6 +11,7 @@ const trayectoriaRoutes = require('./routes/trayectoriaRoutes');
 const agendaRoutes = require('./routes/agendaRoutes');
 const aliadosRoutes = require('./routes/aliadosRoutes');
 const { query } = require('./config/db');
+const { streamDriveFile, getFilesystemDisk } = require('./services/storageService');
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -32,14 +33,17 @@ app.use(morgan('dev'));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Archivos estáticos locales (fotos subidas por los módulos CRUD)
+// Archivos en Google Drive servidos vía proxy seguro (imágenes y PDFs)
+app.get('/uploads/drive/:fileId', (req, res) => streamDriveFile(req.params.fileId, res));
+
+// Archivos estáticos locales (fotos y PDFs cuando FILESYSTEM_DISK=local)
 app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
 
 // Healthcheck
 app.get('/api/health', async (_req, res) => {
   try {
     await query('SELECT 1');
-    return res.json({ status: 'ok', database: 'connected' });
+    return res.json({ status: 'ok', database: 'connected', filesystem: getFilesystemDisk() });
   } catch (err) {
     return res.status(500).json({ status: 'error', database: 'disconnected', message: err.message });
   }
@@ -62,5 +66,7 @@ app.use((err, _req, res, _next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Servidor API MUIG & SIMUIG escuchando en http://localhost:${PORT}`);
+  console.log(
+    `Servidor API MUIG & SIMUIG escuchando en http://localhost:${PORT} (FILESYSTEM_DISK=${getFilesystemDisk()})`
+  );
 });

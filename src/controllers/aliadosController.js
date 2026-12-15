@@ -1,5 +1,5 @@
 const { query, getClient } = require('../config/db');
-const { getPublicUploadUrl, removeLocalFileIfExists } = require('../config/upload');
+const { saveImageFile, deleteStoredFile } = require('../config/upload');
 const { logAudit } = require('../services/auditService');
 
 async function listPublicAliados(_req, res) {
@@ -47,6 +47,7 @@ async function createAliado(req, res) {
   }
 
   const client = await getClient();
+  const uploadedUrls = [];
   try {
     await client.query('BEGIN');
 
@@ -61,25 +62,13 @@ async function createAliado(req, res) {
       });
     }
 
-    let idFoto = null;
-    if (req.file) {
-      const publicUrl = getPublicUploadUrl('aliados', req.file.filename);
-      const fotoRes = await client.query(
-        `INSERT INTO fotos (url_foto, alt_text, is_portada)
-         VALUES ($1, $2, TRUE) RETURNING id_foto`,
-        [publicUrl, String(nombre).trim()]
-      );
-      idFoto = fotoRes.rows[0].id_foto;
-    }
-
     const { rows } = await client.query(
       `INSERT INTO aliado (nombre, descripcion, id_foto, sitio_web, orden_visual, activo, creado_por, actualizado_por)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+       VALUES ($1, $2, NULL, $3, $4, $5, $6, $6)
        RETURNING *`,
       [
         String(nombre).trim(),
         descripcion || null,
-        idFoto,
         sitio_web || null,
         parsedOrden,
         activo === true || activo === 'true',
@@ -87,17 +76,41 @@ async function createAliado(req, res) {
       ]
     );
 
+    let aliado = rows[0];
+
+    if (req.file) {
+      const savedImg = await saveImageFile({
+        moduleFolder: 'aliados',
+        entityId: aliado.id_aliado,
+        file: req.file,
+        index: 0,
+        allowOverwrite: true,
+      });
+      uploadedUrls.push(savedImg.url);
+      const fotoRes = await client.query(
+        `INSERT INTO fotos (url_foto, alt_text, is_portada)
+         VALUES ($1, $2, TRUE) RETURNING id_foto`,
+        [savedImg.url, String(nombre).trim()]
+      );
+      const updatedRes = await client.query(
+        `UPDATE aliado SET id_foto = $1 WHERE id_aliado = $2 RETURNING *`,
+        [fotoRes.rows[0].id_foto, aliado.id_aliado]
+      );
+      aliado = updatedRes.rows[0];
+    }
+
     await client.query('COMMIT');
 
     await logAudit({
       modulo: 'ALIADOS',
       estado: 'OK',
-      detalle: { accion: 'CREAR', id_aliado: rows[0].id_aliado, usuario: req.user.id_usuario },
+      detalle: { accion: 'CREAR', id_aliado: aliado.id_aliado, usuario: req.user.id_usuario },
     });
 
-    return res.status(201).json({ message: 'Aliado creado correctamente.', aliado: rows[0] });
+    return res.status(201).json({ message: 'Aliado creado correctamente.', aliado });
   } catch (err) {
     await client.query('ROLLBACK');
+    await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
     console.error('Error creando aliado:', err);
     return res.status(500).json({ error: 'Error al crear el aliado.' });
   } finally {
@@ -110,6 +123,8 @@ async function updateAliado(req, res) {
   const { nombre, descripcion, sitio_web, orden_visual, activo } = req.body || {};
 
   const client = await getClient();
+  const uploadedUrls = [];
+  const urlsToDeleteAfterCommit = [];
   try {
     await client.query('BEGIN');
 
@@ -151,12 +166,21 @@ async function updateAliado(req, res) {
     }
 
     let idFoto = prevRes.rows[0].id_foto;
+    let savedImgUrl = null;
     if (req.file) {
-      const publicUrl = getPublicUploadUrl('aliados', req.file.filename);
+      const savedImg = await saveImageFile({
+        moduleFolder: 'aliados',
+        entityId: Number(id),
+        file: req.file,
+        index: 0,
+        allowOverwrite: true,
+      });
+      savedImgUrl = savedImg.url;
+      uploadedUrls.push(savedImg.url);
       const fotoRes = await client.query(
         `INSERT INTO fotos (url_foto, alt_text, is_portada)
          VALUES ($1, $2, TRUE) RETURNING id_foto`,
-        [publicUrl, nombre || 'Logo aliado']
+        [savedImg.url, nombre || 'Logo aliado']
       );
       idFoto = fotoRes.rows[0].id_foto;
     }
@@ -190,10 +214,14 @@ async function updateAliado(req, res) {
 
     if (req.file && prevRes.rows[0].id_foto) {
       await client.query('DELETE FROM fotos WHERE id_foto = $1', [prevRes.rows[0].id_foto]);
-      removeLocalFileIfExists(prevRes.rows[0].url_foto);
+      if (prevRes.rows[0].url_foto && prevRes.rows[0].url_foto !== savedImgUrl) {
+        urlsToDeleteAfterCommit.push(prevRes.rows[0].url_foto);
+      }
     }
 
     await client.query('COMMIT');
+
+    await Promise.all(urlsToDeleteAfterCommit.map((url) => deleteStoredFile(url)));
 
     await logAudit({
       modulo: 'ALIADOS',
@@ -204,6 +232,7 @@ async function updateAliado(req, res) {
     return res.json({ message: 'Aliado actualizado correctamente.', aliado: rows[0] });
   } catch (err) {
     await client.query('ROLLBACK');
+    await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
     console.error('Error actualizando aliado:', err);
     return res.status(500).json({ error: 'Error al actualizar el aliado.' });
   } finally {
@@ -233,10 +262,13 @@ async function deleteAliado(req, res) {
 
     if (prevRes.rows[0]?.id_foto) {
       await client.query('DELETE FROM fotos WHERE id_foto = $1', [prevRes.rows[0].id_foto]);
-      removeLocalFileIfExists(prevRes.rows[0].url_foto);
     }
 
     await client.query('COMMIT');
+
+    if (prevRes.rows[0]?.url_foto) {
+      await deleteStoredFile(prevRes.rows[0].url_foto);
+    }
 
     await logAudit({
       modulo: 'ALIADOS',

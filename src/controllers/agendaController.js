@@ -1,5 +1,10 @@
 const { query, getClient } = require('../config/db');
-const { getPublicUploadUrl, removeLocalFileIfExists } = require('../config/upload');
+const {
+  saveImageFile,
+  savePdfFile,
+  deleteStoredFile,
+  decodeOriginalName,
+} = require('../config/upload');
 const { logAudit } = require('../services/auditService');
 
 let agendaSchemaEnsured = false;
@@ -240,6 +245,7 @@ async function createEvento(req, res) {
     es_dia_completo = 'true',
     lugar = 'Museo Universitario de Ingeniería Geológica',
     estado = 'PUBLICADO',
+    portada_nueva_index,
   } = req.body || {};
 
   if (!titulo || !resumen || !fecha_inicio) {
@@ -251,25 +257,9 @@ async function createEvento(req, res) {
 
   await ensureAgendaMediaSchema();
   const client = await getClient();
+  const uploadedUrls = [];
   try {
     await client.query('BEGIN');
-
-    const pdfUrl = uploadedPdf ? getPublicUploadUrl('agenda', uploadedPdf.filename) : null;
-    const pdfName = uploadedPdf ? uploadedPdf.originalname.slice(0, 200) : null;
-
-    const insertedFotoIds = [];
-    for (let idx = 0; idx < uploadedImages.length; idx++) {
-      const file = uploadedImages[idx];
-      const publicUrl = getPublicUploadUrl('agenda', file.filename);
-      const fotoRes = await client.query(
-        `INSERT INTO fotos (url_foto, alt_text, is_portada)
-         VALUES ($1, $2, $3) RETURNING id_foto`,
-        [publicUrl, String(titulo).trim(), idx === 0]
-      );
-      insertedFotoIds.push(fotoRes.rows[0].id_foto);
-    }
-
-    const idFotoPortada = insertedFotoIds[0] || null;
 
     const { rows } = await client.query(
       `INSERT INTO agenda_evento (
@@ -277,7 +267,7 @@ async function createEvento(req, res) {
          hora_inicio, hora_fin, es_dia_completo, lugar,
          id_foto_portada, url_pdf, nombre_pdf, estado, creado_por, actualizado_por
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,NULL,NULL,$10,$11,$11)
        RETURNING *`,
       [
         String(titulo).trim(),
@@ -289,15 +279,55 @@ async function createEvento(req, res) {
         hora_fin || null,
         es_dia_completo === true || es_dia_completo === 'true',
         String(lugar).trim(),
-        idFotoPortada,
-        pdfUrl,
-        pdfName,
         estado,
         req.user.id_usuario,
       ]
     );
 
-    const evento = rows[0];
+    let evento = rows[0];
+
+    let pdfUrl = null;
+    let pdfName = null;
+    if (uploadedPdf) {
+      const savedPdf = await savePdfFile({
+        moduleFolder: 'agenda',
+        file: uploadedPdf,
+      });
+      uploadedUrls.push(savedPdf.url);
+      pdfUrl = savedPdf.url;
+      pdfName = decodeOriginalName(uploadedPdf.originalname).slice(0, 200);
+    }
+
+    const parsedCoverIdx =
+      portada_nueva_index !== undefined && portada_nueva_index !== ''
+        ? Number(portada_nueva_index)
+        : 0;
+    const coverNewIdx =
+      Number.isInteger(parsedCoverIdx) &&
+      parsedCoverIdx >= 0 &&
+      parsedCoverIdx < uploadedImages.length
+        ? parsedCoverIdx
+        : 0;
+
+    const insertedFotoIds = [];
+    for (let idx = 0; idx < uploadedImages.length; idx++) {
+      const file = uploadedImages[idx];
+      const savedImg = await saveImageFile({
+        moduleFolder: 'agenda',
+        entityId: evento.id_evento,
+        file,
+        index: idx,
+      });
+      uploadedUrls.push(savedImg.url);
+      const fotoRes = await client.query(
+        `INSERT INTO fotos (url_foto, alt_text, is_portada)
+         VALUES ($1, $2, $3) RETURNING id_foto`,
+        [savedImg.url, String(titulo).trim(), idx === coverNewIdx]
+      );
+      insertedFotoIds.push(fotoRes.rows[0].id_foto);
+    }
+
+    const idFotoPortada = insertedFotoIds[coverNewIdx] || insertedFotoIds[0] || null;
 
     for (let idx = 0; idx < insertedFotoIds.length; idx++) {
       await client.query(
@@ -305,6 +335,17 @@ async function createEvento(req, res) {
          VALUES ($1, $2, $3)`,
         [evento.id_evento, insertedFotoIds[idx], idx]
       );
+    }
+
+    if (idFotoPortada || pdfUrl) {
+      const updatedRes = await client.query(
+        `UPDATE agenda_evento
+         SET id_foto_portada = $1, url_pdf = $2, nombre_pdf = $3
+         WHERE id_evento = $4
+         RETURNING *`,
+        [idFotoPortada, pdfUrl, pdfName, evento.id_evento]
+      );
+      evento = updatedRes.rows[0];
     }
 
     await client.query('COMMIT');
@@ -318,6 +359,7 @@ async function createEvento(req, res) {
     return res.status(201).json({ message: 'Evento creado correctamente.', evento });
   } catch (err) {
     await client.query('ROLLBACK');
+    await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
     console.error('Error creando evento:', err);
     return res.status(500).json({ error: 'Error al crear el evento.' });
   } finally {
@@ -340,6 +382,8 @@ async function updateEvento(req, res) {
     estado,
     eliminar_fotos_ids,
     eliminar_pdf,
+    portada_foto_id,
+    portada_nueva_index,
   } = req.body || {};
 
   const uploadedImages = extractUploadedImages(req);
@@ -348,6 +392,8 @@ async function updateEvento(req, res) {
 
   await ensureAgendaMediaSchema();
   const client = await getClient();
+  const uploadedUrls = [];
+  const urlsToDeleteAfterCommit = [];
   try {
     await client.query('BEGIN');
 
@@ -368,13 +414,20 @@ async function updateEvento(req, res) {
     let nextPdfName = prevEvento.nombre_pdf;
 
     if (eliminar_pdf === 'true' && !uploadedPdf) {
-      if (prevEvento.url_pdf) removeLocalFileIfExists(prevEvento.url_pdf);
+      if (prevEvento.url_pdf) urlsToDeleteAfterCommit.push(prevEvento.url_pdf);
       nextPdfUrl = null;
       nextPdfName = null;
     } else if (uploadedPdf) {
-      if (prevEvento.url_pdf) removeLocalFileIfExists(prevEvento.url_pdf);
-      nextPdfUrl = getPublicUploadUrl('agenda', uploadedPdf.filename);
-      nextPdfName = uploadedPdf.originalname.slice(0, 200);
+      const savedPdf = await savePdfFile({
+        moduleFolder: 'agenda',
+        file: uploadedPdf,
+      });
+      uploadedUrls.push(savedPdf.url);
+      if (prevEvento.url_pdf && prevEvento.url_pdf !== savedPdf.url) {
+        urlsToDeleteAfterCommit.push(prevEvento.url_pdf);
+      }
+      nextPdfUrl = savedPdf.url;
+      nextPdfName = decodeOriginalName(uploadedPdf.originalname).slice(0, 200);
     }
 
     // Eliminar fotos seleccionadas individualmente
@@ -399,11 +452,12 @@ async function updateEvento(req, res) {
       }
       for (const f of toRemove.rows) {
         await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
-        removeLocalFileIfExists(f.url_foto);
+        if (f.url_foto) urlsToDeleteAfterCommit.push(f.url_foto);
       }
     }
 
     // Agregar nuevas imágenes conservando el orden
+    const insertedNewFotoIds = [];
     if (uploadedImages.length > 0) {
       const currentMeta = await client.query(
         `SELECT COALESCE(MAX(ef.orden), -1) AS max_orden,
@@ -417,12 +471,19 @@ async function updateEvento(req, res) {
       let hasPortada = Boolean(currentMeta.rows[0]?.has_portada);
 
       for (const file of uploadedImages) {
-        const publicUrl = getPublicUploadUrl('agenda', file.filename);
+        const savedImg = await saveImageFile({
+          moduleFolder: 'agenda',
+          entityId: Number(id),
+          file,
+          index: nextOrden,
+        });
+        uploadedUrls.push(savedImg.url);
         const fotoRes = await client.query(
           `INSERT INTO fotos (url_foto, alt_text, is_portada)
            VALUES ($1, $2, $3) RETURNING id_foto`,
-          [publicUrl, titulo ? String(titulo).trim() : prevEvento.titulo, !hasPortada]
+          [savedImg.url, titulo ? String(titulo).trim() : prevEvento.titulo, !hasPortada]
         );
+        insertedNewFotoIds.push(fotoRes.rows[0].id_foto);
         hasPortada = true;
         await client.query(
           `INSERT INTO agenda_evento_foto (id_evento, id_foto, orden)
@@ -431,6 +492,38 @@ async function updateEvento(req, res) {
         );
         nextOrden += 1;
       }
+    }
+
+    // Aplicar foto de portada seleccionada explícitamente (existente o recién subida)
+    let desiredCoverId = null;
+    if (portada_nueva_index !== undefined && portada_nueva_index !== '') {
+      const idx = Number(portada_nueva_index);
+      if (Number.isInteger(idx) && idx >= 0 && idx < insertedNewFotoIds.length) {
+        desiredCoverId = insertedNewFotoIds[idx];
+      }
+    } else if (portada_foto_id !== undefined && portada_foto_id !== '') {
+      const pid = Number(portada_foto_id);
+      if (Number.isInteger(pid) && pid > 0) {
+        const checkCover = await client.query(
+          `SELECT id_foto FROM agenda_evento_foto WHERE id_evento = $1 AND id_foto = $2`,
+          [Number(id), pid]
+        );
+        if (checkCover.rows.length > 0) {
+          desiredCoverId = pid;
+        }
+      }
+    }
+
+    if (desiredCoverId) {
+      await client.query(
+        `UPDATE fotos
+         SET is_portada = FALSE
+         WHERE id_foto IN (SELECT id_foto FROM agenda_evento_foto WHERE id_evento = $1)`,
+        [Number(id)]
+      );
+      await client.query(`UPDATE fotos SET is_portada = TRUE WHERE id_foto = $1`, [
+        desiredCoverId,
+      ]);
     }
 
     // Determinar portada actual
@@ -493,6 +586,13 @@ async function updateEvento(req, res) {
 
     await client.query('COMMIT');
 
+    const newUrlSet = new Set(uploadedUrls);
+    await Promise.all(
+      urlsToDeleteAfterCommit
+        .filter((url) => url && !newUrlSet.has(url))
+        .map((url) => deleteStoredFile(url))
+    );
+
     await logAudit({
       modulo: 'AGENDA',
       estado: 'OK',
@@ -502,6 +602,7 @@ async function updateEvento(req, res) {
     return res.json({ message: 'Evento actualizado correctamente.', evento: rows[0] });
   } catch (err) {
     await client.query('ROLLBACK');
+    await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
     console.error('Error actualizando evento:', err);
     return res.status(500).json({ error: 'Error al actualizar el evento.' });
   } finally {
@@ -539,14 +640,15 @@ async function deleteEvento(req, res) {
 
     for (const f of fotosRes.rows) {
       await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
-      removeLocalFileIfExists(f.url_foto);
-    }
-
-    if (prevRes.rows[0]?.url_pdf) {
-      removeLocalFileIfExists(prevRes.rows[0].url_pdf);
     }
 
     await client.query('COMMIT');
+
+    const urlsToDelete = fotosRes.rows.map((f) => f.url_foto).filter(Boolean);
+    if (prevRes.rows[0]?.url_pdf) {
+      urlsToDelete.push(prevRes.rows[0].url_pdf);
+    }
+    await Promise.all(urlsToDelete.map((url) => deleteStoredFile(url)));
 
     await logAudit({
       modulo: 'AGENDA',

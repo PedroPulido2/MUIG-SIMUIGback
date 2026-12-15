@@ -1,5 +1,10 @@
 const { query, getClient } = require('../config/db');
-const { getPublicUploadUrl, removeLocalFileIfExists } = require('../config/upload');
+const {
+  saveImageFile,
+  savePdfFile,
+  deleteStoredFile,
+  decodeOriginalName,
+} = require('../config/upload');
 const { logAudit } = require('../services/auditService');
 
 let mediaColumnsEnsured = false;
@@ -215,6 +220,7 @@ async function createTrayectoria(req, res) {
     fecha_fin,
     url_externa,
     estado = 'PUBLICADO',
+    portada_nueva_index,
   } = req.body || {};
 
   if (!id_categoria || !titulo || !resumen || !fecha_inicio) {
@@ -229,11 +235,9 @@ async function createTrayectoria(req, res) {
   await ensureTrayectoriaMediaColumns();
 
   const client = await getClient();
+  const uploadedUrls = [];
   try {
     await client.query('BEGIN');
-
-    const pdfUrl = uploadedPdf ? getPublicUploadUrl('trayectoria', uploadedPdf.filename) : null;
-    const pdfName = uploadedPdf ? uploadedPdf.originalname.slice(0, 200) : null;
 
     const insertRes = await client.query(
       `INSERT INTO trayectoria (
@@ -241,7 +245,7 @@ async function createTrayectoria(req, res) {
          entidad_sede, ciudad_ubicacion, modalidad, fecha_inicio, fecha_fin,
          url_externa, url_pdf, nombre_pdf, estado, creado_por, actualizado_por
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12,$13,$13)
        RETURNING *`,
       [
         Number(id_categoria),
@@ -255,22 +259,54 @@ async function createTrayectoria(req, res) {
         fecha_inicio,
         fecha_fin || null,
         url_externa || null,
-        pdfUrl,
-        pdfName,
         estado,
         req.user.id_usuario,
       ]
     );
 
-    const item = insertRes.rows[0];
+    let item = insertRes.rows[0];
+
+    if (uploadedPdf) {
+      const savedPdf = await savePdfFile({
+        moduleFolder: 'trayectoria',
+        file: uploadedPdf,
+      });
+      uploadedUrls.push(savedPdf.url);
+      const pdfName = decodeOriginalName(uploadedPdf.originalname).slice(0, 200);
+      const updatedRes = await client.query(
+        `UPDATE trayectoria
+         SET url_pdf = $1, nombre_pdf = $2
+         WHERE id_trayectoria = $3
+         RETURNING *`,
+        [savedPdf.url, pdfName, item.id_trayectoria]
+      );
+      item = updatedRes.rows[0];
+    }
+
+    const parsedCoverIdx =
+      portada_nueva_index !== undefined && portada_nueva_index !== ''
+        ? Number(portada_nueva_index)
+        : 0;
+    const coverNewIdx =
+      Number.isInteger(parsedCoverIdx) &&
+      parsedCoverIdx >= 0 &&
+      parsedCoverIdx < uploadedImages.length
+        ? parsedCoverIdx
+        : 0;
 
     for (let idx = 0; idx < uploadedImages.length; idx++) {
       const file = uploadedImages[idx];
-      const publicUrl = getPublicUploadUrl('trayectoria', file.filename);
+      const savedImg = await saveImageFile({
+        moduleFolder: 'trayectoria',
+        entityId: item.id_trayectoria,
+        file,
+        index: idx,
+      });
+      uploadedUrls.push(savedImg.url);
       const fotoRes = await client.query(
         `INSERT INTO fotos (url_foto, alt_text, is_portada)
          VALUES ($1, $2, $3) RETURNING id_foto`,
-        [publicUrl, String(titulo).trim(), idx === 0]
+        [savedImg.url, String(titulo).trim(), idx === coverNewIdx]
       );
       await client.query(
         `INSERT INTO trayectoria_foto (id_trayectoria, id_foto, orden)
@@ -290,6 +326,7 @@ async function createTrayectoria(req, res) {
     return res.status(201).json({ message: 'Actividad creada correctamente.', actividad: item });
   } catch (err) {
     await client.query('ROLLBACK');
+    await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
     console.error('Error creando trayectoria:', err);
     return res.status(500).json({ error: 'Error al crear la actividad de trayectoria.' });
   } finally {
@@ -315,6 +352,8 @@ async function updateTrayectoria(req, res) {
     eliminar_foto,
     eliminar_fotos_ids,
     eliminar_pdf,
+    portada_foto_id,
+    portada_nueva_index,
   } = req.body || {};
 
   const uploadedImages = extractUploadedImages(req);
@@ -324,6 +363,8 @@ async function updateTrayectoria(req, res) {
   await ensureTrayectoriaMediaColumns();
 
   const client = await getClient();
+  const uploadedUrls = [];
+  const urlsToDeleteAfterCommit = [];
   try {
     await client.query('BEGIN');
 
@@ -344,13 +385,20 @@ async function updateTrayectoria(req, res) {
     let nextPdfName = prevItem.nombre_pdf;
 
     if (eliminar_pdf === 'true' && !uploadedPdf) {
-      if (prevItem.url_pdf) removeLocalFileIfExists(prevItem.url_pdf);
+      if (prevItem.url_pdf) urlsToDeleteAfterCommit.push(prevItem.url_pdf);
       nextPdfUrl = null;
       nextPdfName = null;
     } else if (uploadedPdf) {
-      if (prevItem.url_pdf) removeLocalFileIfExists(prevItem.url_pdf);
-      nextPdfUrl = getPublicUploadUrl('trayectoria', uploadedPdf.filename);
-      nextPdfName = uploadedPdf.originalname.slice(0, 200);
+      const savedPdf = await savePdfFile({
+        moduleFolder: 'trayectoria',
+        file: uploadedPdf,
+      });
+      uploadedUrls.push(savedPdf.url);
+      if (prevItem.url_pdf && prevItem.url_pdf !== savedPdf.url) {
+        urlsToDeleteAfterCommit.push(prevItem.url_pdf);
+      }
+      nextPdfUrl = savedPdf.url;
+      nextPdfName = decodeOriginalName(uploadedPdf.originalname).slice(0, 200);
     }
 
     const { rows } = await client.query(
@@ -405,7 +453,7 @@ async function updateTrayectoria(req, res) {
       await client.query('DELETE FROM trayectoria_foto WHERE id_trayectoria = $1', [Number(id)]);
       for (const f of oldFotos.rows) {
         await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
-        removeLocalFileIfExists(f.url_foto);
+        if (f.url_foto) urlsToDeleteAfterCommit.push(f.url_foto);
       }
     } else if (removePhotoIds.length > 0) {
       // Eliminar fotos seleccionadas individualmente
@@ -423,11 +471,12 @@ async function updateTrayectoria(req, res) {
       );
       for (const f of toRemove.rows) {
         await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
-        removeLocalFileIfExists(f.url_foto);
+        if (f.url_foto) urlsToDeleteAfterCommit.push(f.url_foto);
       }
     }
 
     // Agregar nuevas imágenes subidas conservando el orden
+    const insertedNewFotoIds = [];
     if (uploadedImages.length > 0) {
       const currentMeta = await client.query(
         `SELECT COALESCE(MAX(tf.orden), -1) AS max_orden,
@@ -441,12 +490,19 @@ async function updateTrayectoria(req, res) {
       let hasPortada = Boolean(currentMeta.rows[0]?.has_portada);
 
       for (const file of uploadedImages) {
-        const publicUrl = getPublicUploadUrl('trayectoria', file.filename);
+        const savedImg = await saveImageFile({
+          moduleFolder: 'trayectoria',
+          entityId: Number(id),
+          file,
+          index: nextOrden,
+        });
+        uploadedUrls.push(savedImg.url);
         const fotoRes = await client.query(
           `INSERT INTO fotos (url_foto, alt_text, is_portada)
            VALUES ($1, $2, $3) RETURNING id_foto`,
-          [publicUrl, rows[0].titulo, !hasPortada]
+          [savedImg.url, rows[0].titulo, !hasPortada]
         );
+        insertedNewFotoIds.push(fotoRes.rows[0].id_foto);
         hasPortada = true;
         await client.query(
           `INSERT INTO trayectoria_foto (id_trayectoria, id_foto, orden)
@@ -455,6 +511,38 @@ async function updateTrayectoria(req, res) {
         );
         nextOrden += 1;
       }
+    }
+
+    // Aplicar foto de portada seleccionada explícitamente (existente o recién subida)
+    let desiredCoverId = null;
+    if (portada_nueva_index !== undefined && portada_nueva_index !== '') {
+      const idx = Number(portada_nueva_index);
+      if (Number.isInteger(idx) && idx >= 0 && idx < insertedNewFotoIds.length) {
+        desiredCoverId = insertedNewFotoIds[idx];
+      }
+    } else if (portada_foto_id !== undefined && portada_foto_id !== '') {
+      const pid = Number(portada_foto_id);
+      if (Number.isInteger(pid) && pid > 0) {
+        const checkCover = await client.query(
+          `SELECT id_foto FROM trayectoria_foto WHERE id_trayectoria = $1 AND id_foto = $2`,
+          [Number(id), pid]
+        );
+        if (checkCover.rows.length > 0) {
+          desiredCoverId = pid;
+        }
+      }
+    }
+
+    if (desiredCoverId) {
+      await client.query(
+        `UPDATE fotos
+         SET is_portada = FALSE
+         WHERE id_foto IN (SELECT id_foto FROM trayectoria_foto WHERE id_trayectoria = $1)`,
+        [Number(id)]
+      );
+      await client.query(`UPDATE fotos SET is_portada = TRUE WHERE id_foto = $1`, [
+        desiredCoverId,
+      ]);
     }
 
     // Asegurar que exista portada si quedan fotos
@@ -479,6 +567,13 @@ async function updateTrayectoria(req, res) {
 
     await client.query('COMMIT');
 
+    const newUrlSet = new Set(uploadedUrls);
+    await Promise.all(
+      urlsToDeleteAfterCommit
+        .filter((url) => url && !newUrlSet.has(url))
+        .map((url) => deleteStoredFile(url))
+    );
+
     await logAudit({
       modulo: 'TRAYECTORIA',
       estado: 'OK',
@@ -488,6 +583,7 @@ async function updateTrayectoria(req, res) {
     return res.json({ message: 'Actividad actualizada correctamente.', actividad: rows[0] });
   } catch (err) {
     await client.query('ROLLBACK');
+    await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
     console.error('Error actualizando trayectoria:', err);
     return res.status(500).json({ error: 'Error al actualizar la actividad.' });
   } finally {
@@ -527,13 +623,15 @@ async function deleteTrayectoria(req, res) {
 
     for (const f of fotosRes.rows) {
       await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
-      removeLocalFileIfExists(f.url_foto);
-    }
-    if (itemRes.rows[0]?.url_pdf) {
-      removeLocalFileIfExists(itemRes.rows[0].url_pdf);
     }
 
     await client.query('COMMIT');
+
+    const urlsToDelete = fotosRes.rows.map((f) => f.url_foto).filter(Boolean);
+    if (itemRes.rows[0]?.url_pdf) {
+      urlsToDelete.push(itemRes.rows[0].url_pdf);
+    }
+    await Promise.all(urlsToDelete.map((url) => deleteStoredFile(url)));
 
     await logAudit({
       modulo: 'TRAYECTORIA',
