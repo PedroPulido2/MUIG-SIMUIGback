@@ -1,10 +1,11 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { query, getClient } = require('../config/db');
+const { getClient } = require('../config/db');
 const { JWT_SECRET } = require('../middleware/auth');
 const { logAudit } = require('../services/auditService');
 const { sendPasswordResetEmail } = require('../services/mailService');
+const authModel = require('../models/authModel');
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -19,18 +20,9 @@ async function login(req, res) {
 
   try {
     const normalizedEmail = String(correo).trim().toLowerCase();
-    const { rows } = await query(
-      `SELECT u.id_usuario, u.nombre, u.apellido, u.correo, u.url_foto,
-              r.nombre AS rol,
-              l.id_login, l.password, l.estado, l.intentos_fallidos
-       FROM usuario u
-       JOIN rol r ON r.id_rol = u.id_rol
-       JOIN login l ON l.id_usuario = u.id_usuario
-       WHERE LOWER(u.correo) = $1`,
-      [normalizedEmail]
-    );
+    const user = await authModel.findLoginUserByEmail(normalizedEmail);
 
-    if (rows.length === 0) {
+    if (!user) {
       await logAudit({
         modulo: 'AUTH',
         estado: 'ERROR',
@@ -38,8 +30,6 @@ async function login(req, res) {
       });
       return res.status(401).json({ error: 'Correo o contraseña incorrectos.' });
     }
-
-    const user = rows[0];
 
     if (user.estado === 'EN_VERIFICACION') {
       return res.status(403).json({
@@ -58,10 +48,7 @@ async function login(req, res) {
     if (!validPassword) {
       const nextAttempts = (user.intentos_fallidos || 0) + 1;
       const nextEstado = nextAttempts >= 5 ? 'BLOQUEADO' : 'ACTIVO';
-      await query(
-        `UPDATE login SET intentos_fallidos = $1, estado = $2 WHERE id_login = $3`,
-        [nextAttempts, nextEstado, user.id_login]
-      );
+      await authModel.updateFailedLogin(user.id_login, nextAttempts, nextEstado);
       await logAudit({
         modulo: 'AUTH',
         estado: 'ERROR',
@@ -79,26 +66,12 @@ async function login(req, res) {
       });
     }
 
-    await query(
-      `UPDATE login SET intentos_fallidos = 0, ultimo_acceso = CURRENT_TIMESTAMP WHERE id_login = $1`,
-      [user.id_login]
-    );
+    await authModel.updateSuccessfulLogin(user.id_login);
 
-    let modulos = [];
-    if (user.rol === 'SUPERADMINISTRADOR') {
-      const modRes = await query('SELECT nombre FROM modulo ORDER BY nombre ASC');
-      modulos = modRes.rows.map((m) => m.nombre);
-    } else {
-      const modRes = await query(
-        `SELECT m.nombre
-         FROM usuario_modulo um
-         JOIN modulo m ON m.id_modulo = um.modulo_id_modulo
-         WHERE um.usuario_id_usuario = $1
-         ORDER BY m.nombre ASC`,
-        [user.id_usuario]
-      );
-      modulos = modRes.rows.map((m) => m.nombre);
-    }
+    const modulos =
+      user.rol === 'SUPERADMINISTRADOR'
+        ? await authModel.getAllModuleNames()
+        : await authModel.getUserModuleNames(user.id_usuario);
 
     const token = jwt.sign(
       { id_usuario: user.id_usuario, rol: user.rol, correo: user.correo },
@@ -142,19 +115,12 @@ async function verifyActivationToken(req, res) {
 
   try {
     const tokenHash = hashToken(String(token));
-    const { rows } = await query(
-      `SELECT u.id_usuario, u.nombre, u.apellido, u.correo, u.activation_token_expires_at
-       FROM usuario u
-       JOIN login l ON l.id_usuario = u.id_usuario
-       WHERE u.activation_token_hash = $1 AND l.estado = 'EN_VERIFICACION'`,
-      [tokenHash]
-    );
+    const user = await authModel.findUserByActivationToken(tokenHash);
 
-    if (rows.length === 0) {
+    if (!user) {
       return res.status(404).json({ valid: false, error: 'El enlace de activación no es válido o ya fue utilizado.' });
     }
 
-    const user = rows[0];
     if (new Date(user.activation_token_expires_at) < new Date()) {
       return res.status(410).json({ valid: false, error: 'El enlace de activación ha expirado. Solicita uno nuevo al Administrador.' });
     }
@@ -189,21 +155,13 @@ async function activateAccount(req, res) {
     await client.query('BEGIN');
     const tokenHash = hashToken(String(token));
 
-    const { rows } = await client.query(
-      `SELECT u.id_usuario, u.correo, u.activation_token_expires_at
-       FROM usuario u
-       JOIN login l ON l.id_usuario = u.id_usuario
-       WHERE u.activation_token_hash = $1 AND l.estado = 'EN_VERIFICACION'
-       FOR UPDATE`,
-      [tokenHash]
-    );
+    const user = await authModel.findUserByActivationToken(tokenHash, { forUpdate: true, client });
 
-    if (rows.length === 0) {
+    if (!user) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Enlace de activación inválido o ya utilizado.' });
     }
 
-    const user = rows[0];
     if (new Date(user.activation_token_expires_at) < new Date()) {
       await client.query('ROLLBACK');
       return res.status(410).json({ error: 'El enlace de activación ha expirado.' });
@@ -211,19 +169,8 @@ async function activateAccount(req, res) {
 
     const passwordHash = await bcrypt.hash(String(password), 10);
 
-    await client.query(
-      `UPDATE login
-       SET password = $1, estado = 'ACTIVO', intentos_fallidos = 0, ultimo_acceso = CURRENT_TIMESTAMP
-       WHERE id_usuario = $2`,
-      [passwordHash, user.id_usuario]
-    );
-
-    await client.query(
-      `UPDATE usuario
-       SET activation_token_hash = NULL, activation_token_expires_at = NULL
-       WHERE id_usuario = $1`,
-      [user.id_usuario]
-    );
+    await authModel.activateUserLogin(user.id_usuario, passwordHash, client);
+    await authModel.clearActivationToken(user.id_usuario, client);
 
     await client.query('COMMIT');
 
@@ -251,21 +198,14 @@ async function forgotPassword(req, res) {
 
   const normalizedEmail = String(correo).trim().toLowerCase();
   try {
-    const { rows } = await query(
-      `SELECT u.id_usuario, u.nombre, u.apellido, u.correo, l.estado
-       FROM usuario u
-       JOIN login l ON l.id_usuario = u.id_usuario
-       WHERE LOWER(u.correo) = $1`,
-      [normalizedEmail]
-    );
+    const user = await authModel.findUserForPasswordReset(normalizedEmail);
 
-    if (rows.length === 0) {
+    if (!user) {
       return res.json({
         message: 'Si el correo está registrado, recibirás un enlace para restablecer tu contraseña.',
       });
     }
 
-    const user = rows[0];
     if (user.estado === 'EN_VERIFICACION') {
       return res.status(400).json({
         error: 'Tu cuenta aún está pendiente de verificación. Revisa tu correo de activación inicial.',
@@ -282,12 +222,7 @@ async function forgotPassword(req, res) {
     const tokenHash = hashToken(rawToken);
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hora
 
-    await query(
-      `UPDATE usuario
-       SET reset_token_hash = $1, reset_token_expires_at = $2
-       WHERE id_usuario = $3`,
-      [tokenHash, expiresAt, user.id_usuario]
-    );
+    await authModel.saveResetToken(user.id_usuario, tokenHash, expiresAt);
 
     const mailResult = await sendPasswordResetEmail({
       to: user.correo,
@@ -319,21 +254,15 @@ async function verifyResetToken(req, res) {
 
   try {
     const tokenHash = hashToken(String(token));
-    const { rows } = await query(
-      `SELECT u.id_usuario, u.nombre, u.apellido, u.correo, u.reset_token_expires_at
-       FROM usuario u
-       WHERE u.reset_token_hash = $1`,
-      [tokenHash]
-    );
+    const user = await authModel.findUserByResetToken(tokenHash);
 
-    if (rows.length === 0) {
+    if (!user) {
       return res.status(404).json({
         valid: false,
         error: 'El enlace de recuperación no es válido o ya fue utilizado.',
       });
     }
 
-    const user = rows[0];
     if (new Date(user.reset_token_expires_at) < new Date()) {
       return res.status(410).json({
         valid: false,
@@ -371,20 +300,13 @@ async function resetPassword(req, res) {
     await client.query('BEGIN');
     const tokenHash = hashToken(String(token));
 
-    const { rows } = await client.query(
-      `SELECT u.id_usuario, u.correo, u.reset_token_expires_at
-       FROM usuario u
-       WHERE u.reset_token_hash = $1
-       FOR UPDATE`,
-      [tokenHash]
-    );
+    const user = await authModel.findUserByResetToken(tokenHash, { forUpdate: true, client });
 
-    if (rows.length === 0) {
+    if (!user) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'El enlace de recuperación no es válido o ya fue utilizado.' });
     }
 
-    const user = rows[0];
     if (new Date(user.reset_token_expires_at) < new Date()) {
       await client.query('ROLLBACK');
       return res.status(410).json({ error: 'El enlace de recuperación ha expirado.' });
@@ -392,19 +314,8 @@ async function resetPassword(req, res) {
 
     const passwordHash = await bcrypt.hash(String(password), 10);
 
-    await client.query(
-      `UPDATE login
-       SET password = $1, estado = 'ACTIVO', intentos_fallidos = 0, ultimo_acceso = CURRENT_TIMESTAMP
-       WHERE id_usuario = $2`,
-      [passwordHash, user.id_usuario]
-    );
-
-    await client.query(
-      `UPDATE usuario
-       SET reset_token_hash = NULL, reset_token_expires_at = NULL
-       WHERE id_usuario = $1`,
-      [user.id_usuario]
-    );
+    await authModel.activateUserLogin(user.id_usuario, passwordHash, client);
+    await authModel.clearResetToken(user.id_usuario, client);
 
     await client.query('COMMIT');
 

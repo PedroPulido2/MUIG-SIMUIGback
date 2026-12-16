@@ -1,4 +1,4 @@
-const { query, getClient } = require('../config/db');
+const { getClient } = require('../config/db');
 const {
   saveImageFile,
   savePdfFile,
@@ -6,22 +6,7 @@ const {
   decodeOriginalName,
 } = require('../config/upload');
 const { logAudit } = require('../services/auditService');
-
-let mediaColumnsEnsured = false;
-
-async function ensureTrayectoriaMediaColumns() {
-  if (mediaColumnsEnsured) return;
-  try {
-    await query(
-      `ALTER TABLE trayectoria
-       ADD COLUMN IF NOT EXISTS url_pdf VARCHAR(255),
-       ADD COLUMN IF NOT EXISTS nombre_pdf VARCHAR(200)`
-    );
-    mediaColumnsEnsured = true;
-  } catch (err) {
-    console.warn('No se pudo verificar columnas PDF en trayectoria:', err.message);
-  }
-}
+const trayectoriaModel = require('../models/trayectoriaModel');
 
 function extractUploadedImages(req) {
   const list = [];
@@ -67,13 +52,8 @@ function parseIdList(raw) {
 
 async function listCategories(_req, res) {
   try {
-    const { rows } = await query(
-      `SELECT id_categoria, nombre, activo
-       FROM categoria_trayectoria
-       WHERE activo = TRUE
-       ORDER BY nombre ASC`
-    );
-    return res.json({ categorias: rows });
+    const categorias = await trayectoriaModel.findActiveCategories();
+    return res.json({ categorias });
   } catch (err) {
     console.error('Error listando categorías de trayectoria:', err);
     return res.status(500).json({ error: 'Error al cargar categorías.' });
@@ -86,11 +66,8 @@ async function createCategory(req, res) {
     return res.status(400).json({ error: 'El nombre de la categoría es obligatorio.' });
   }
   try {
-    const { rows } = await query(
-      `INSERT INTO categoria_trayectoria (nombre) VALUES ($1) RETURNING id_categoria, nombre, activo`,
-      [String(nombre).trim()]
-    );
-    return res.status(201).json({ categoria: rows[0] });
+    const categoria = await trayectoriaModel.insertCategory(String(nombre).trim());
+    return res.status(201).json({ categoria });
   } catch (err) {
     if (err.code === '23505') {
       return res.status(409).json({ error: 'Esa categoría ya existe.' });
@@ -103,65 +80,14 @@ async function listTrayectoria(req, res) {
   const { anio, categoria, includeAll } = req.query;
   const isAdminList = includeAll === 'true' && Boolean(req.user);
 
-  const conditions = [];
-  const params = [];
-
-  if (!isAdminList) {
-    conditions.push(`t.estado = 'PUBLICADO'`);
-  }
-  if (anio && anio !== 'todos') {
-    params.push(Number(anio));
-    conditions.push(`EXTRACT(YEAR FROM t.fecha_inicio) = $${params.length}`);
-  }
-  if (categoria && categoria !== 'todos') {
-    params.push(Number(categoria));
-    conditions.push(`t.id_categoria = $${params.length}`);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
   try {
-    await ensureTrayectoriaMediaColumns();
-    const { rows } = await query(
-      `SELECT t.id_trayectoria, t.id_categoria, c.nombre AS categoria,
-              t.titulo, t.resumen, t.descripcion, t.rol_participacion,
-              t.entidad_sede, t.ciudad_ubicacion, t.modalidad,
-              t.fecha_inicio, t.fecha_fin, t.url_externa,
-              t.url_pdf, t.nombre_pdf, t.estado,
-              EXTRACT(YEAR FROM t.fecha_inicio)::INTEGER AS anio,
-              COALESCE(
-                (SELECT json_agg(
-                   json_build_object(
-                     'id_foto', f.id_foto,
-                     'url_foto', f.url_foto,
-                     'alt_text', f.alt_text,
-                     'is_portada', f.is_portada,
-                     'orden', tf.orden
-                   ) ORDER BY f.is_portada DESC, tf.orden ASC
-                 )
-                 FROM trayectoria_foto tf
-                 JOIN fotos f ON f.id_foto = tf.id_foto
-                 WHERE tf.id_trayectoria = t.id_trayectoria),
-                '[]'::json
-              ) AS fotos
-       FROM trayectoria t
-       JOIN categoria_trayectoria c ON c.id_categoria = t.id_categoria
-       ${whereClause}
-       ORDER BY t.fecha_inicio DESC, t.id_trayectoria DESC`,
-      params
-    );
-
-    const yearsRes = await query(
-      `SELECT DISTINCT EXTRACT(YEAR FROM fecha_inicio)::INTEGER AS anio
-       FROM trayectoria
-       ${isAdminList ? '' : "WHERE estado = 'PUBLICADO'"}
-       ORDER BY anio DESC`
-    );
-
-    return res.json({
-      actividades: rows,
-      anios: yearsRes.rows.map((r) => r.anio),
+    await trayectoriaModel.ensureTrayectoriaMediaColumns();
+    const result = await trayectoriaModel.findTrayectoriaList({
+      isAdminList,
+      anio,
+      categoria,
     });
+    return res.json(result);
   } catch (err) {
     console.error('Error listando trayectoria:', err);
     return res.status(500).json({ error: 'Error al consultar la trayectoria.' });
@@ -171,35 +97,12 @@ async function listTrayectoria(req, res) {
 async function getTrayectoriaById(req, res) {
   const { id } = req.params;
   try {
-    await ensureTrayectoriaMediaColumns();
-    const { rows } = await query(
-      `SELECT t.*, c.nombre AS categoria,
-              EXTRACT(YEAR FROM t.fecha_inicio)::INTEGER AS anio,
-              COALESCE(
-                (SELECT json_agg(
-                   json_build_object(
-                     'id_foto', f.id_foto,
-                     'url_foto', f.url_foto,
-                     'alt_text', f.alt_text,
-                     'is_portada', f.is_portada,
-                     'orden', tf.orden
-                   ) ORDER BY f.is_portada DESC, tf.orden ASC
-                 )
-                 FROM trayectoria_foto tf
-                 JOIN fotos f ON f.id_foto = tf.id_foto
-                 WHERE tf.id_trayectoria = t.id_trayectoria),
-                '[]'::json
-              ) AS fotos
-       FROM trayectoria t
-       JOIN categoria_trayectoria c ON c.id_categoria = t.id_categoria
-       WHERE t.id_trayectoria = $1`,
-      [Number(id)]
-    );
-
-    if (rows.length === 0) {
+    await trayectoriaModel.ensureTrayectoriaMediaColumns();
+    const actividad = await trayectoriaModel.findTrayectoriaById(Number(id));
+    if (!actividad) {
       return res.status(404).json({ error: 'Actividad de trayectoria no encontrada.' });
     }
-    return res.json({ actividad: rows[0] });
+    return res.json({ actividad });
   } catch (err) {
     console.error('Error obteniendo actividad:', err);
     return res.status(500).json({ error: 'Error al obtener la actividad.' });
@@ -232,39 +135,31 @@ async function createTrayectoria(req, res) {
   const uploadedImages = extractUploadedImages(req);
   const uploadedPdf = extractUploadedPdf(req);
 
-  await ensureTrayectoriaMediaColumns();
+  await trayectoriaModel.ensureTrayectoriaMediaColumns();
 
   const client = await getClient();
   const uploadedUrls = [];
   try {
     await client.query('BEGIN');
 
-    const insertRes = await client.query(
-      `INSERT INTO trayectoria (
-         id_categoria, titulo, resumen, descripcion, rol_participacion,
-         entidad_sede, ciudad_ubicacion, modalidad, fecha_inicio, fecha_fin,
-         url_externa, url_pdf, nombre_pdf, estado, creado_por, actualizado_por
-       )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12,$13,$13)
-       RETURNING *`,
-      [
-        Number(id_categoria),
-        String(titulo).trim(),
-        String(resumen).trim(),
-        descripcion || null,
-        rol_participacion || null,
-        entidad_sede || null,
-        ciudad_ubicacion || null,
+    let item = await trayectoriaModel.insertTrayectoria(
+      {
+        id_categoria: Number(id_categoria),
+        titulo: String(titulo).trim(),
+        resumen: String(resumen).trim(),
+        descripcion: descripcion || null,
+        rol_participacion: rol_participacion || null,
+        entidad_sede: entidad_sede || null,
+        ciudad_ubicacion: ciudad_ubicacion || null,
         modalidad,
         fecha_inicio,
-        fecha_fin || null,
-        url_externa || null,
+        fecha_fin: fecha_fin || null,
+        url_externa: url_externa || null,
         estado,
-        req.user.id_usuario,
-      ]
+        usuario_id: req.user.id_usuario,
+      },
+      client
     );
-
-    let item = insertRes.rows[0];
 
     if (uploadedPdf) {
       const savedPdf = await savePdfFile({
@@ -273,14 +168,12 @@ async function createTrayectoria(req, res) {
       });
       uploadedUrls.push(savedPdf.url);
       const pdfName = decodeOriginalName(uploadedPdf.originalname).slice(0, 200);
-      const updatedRes = await client.query(
-        `UPDATE trayectoria
-         SET url_pdf = $1, nombre_pdf = $2
-         WHERE id_trayectoria = $3
-         RETURNING *`,
-        [savedPdf.url, pdfName, item.id_trayectoria]
+      item = await trayectoriaModel.updateTrayectoriaPdf(
+        item.id_trayectoria,
+        savedPdf.url,
+        pdfName,
+        client
       );
-      item = updatedRes.rows[0];
     }
 
     const parsedCoverIdx =
@@ -303,16 +196,13 @@ async function createTrayectoria(req, res) {
         index: idx,
       });
       uploadedUrls.push(savedImg.url);
-      const fotoRes = await client.query(
-        `INSERT INTO fotos (url_foto, alt_text, is_portada)
-         VALUES ($1, $2, $3) RETURNING id_foto`,
-        [savedImg.url, String(titulo).trim(), idx === coverNewIdx]
+      const idFoto = await trayectoriaModel.insertFoto(
+        savedImg.url,
+        String(titulo).trim(),
+        idx === coverNewIdx,
+        client
       );
-      await client.query(
-        `INSERT INTO trayectoria_foto (id_trayectoria, id_foto, orden)
-         VALUES ($1, $2, $3)`,
-        [item.id_trayectoria, fotoRes.rows[0].id_foto, idx]
-      );
+      await trayectoriaModel.linkTrayectoriaFoto(item.id_trayectoria, idFoto, idx, client);
     }
 
     await client.query('COMMIT');
@@ -360,7 +250,7 @@ async function updateTrayectoria(req, res) {
   const uploadedPdf = extractUploadedPdf(req);
   const removePhotoIds = parseIdList(eliminar_fotos_ids);
 
-  await ensureTrayectoriaMediaColumns();
+  await trayectoriaModel.ensureTrayectoriaMediaColumns();
 
   const client = await getClient();
   const uploadedUrls = [];
@@ -368,19 +258,12 @@ async function updateTrayectoria(req, res) {
   try {
     await client.query('BEGIN');
 
-    const existingRes = await client.query(
-      `SELECT id_trayectoria, titulo, url_pdf, nombre_pdf
-       FROM trayectoria
-       WHERE id_trayectoria = $1`,
-      [Number(id)]
-    );
-
-    if (existingRes.rows.length === 0) {
+    const prevItem = await trayectoriaModel.findTrayectoriaBasicById(Number(id), client);
+    if (!prevItem) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Actividad no encontrada.' });
     }
 
-    const prevItem = existingRes.rows[0];
     let nextPdfUrl = prevItem.url_pdf;
     let nextPdfName = prevItem.nombre_pdf;
 
@@ -401,93 +284,55 @@ async function updateTrayectoria(req, res) {
       nextPdfName = decodeOriginalName(uploadedPdf.originalname).slice(0, 200);
     }
 
-    const { rows } = await client.query(
-      `UPDATE trayectoria
-       SET id_categoria = COALESCE($1, id_categoria),
-           titulo = COALESCE($2, titulo),
-           resumen = COALESCE($3, resumen),
-           descripcion = $4,
-           rol_participacion = $5,
-           entidad_sede = $6,
-           ciudad_ubicacion = $7,
-           modalidad = COALESCE($8, modalidad),
-           fecha_inicio = COALESCE($9, fecha_inicio),
-           fecha_fin = $10,
-           url_externa = $11,
-           url_pdf = $12,
-           nombre_pdf = $13,
-           estado = COALESCE($14, estado),
-           actualizado_por = $15,
-           fecha_actualizacion = CURRENT_TIMESTAMP
-       WHERE id_trayectoria = $16
-       RETURNING *`,
-      [
-        id_categoria ? Number(id_categoria) : null,
-        titulo ? String(titulo).trim() : null,
-        resumen ? String(resumen).trim() : null,
-        descripcion ?? null,
-        rol_participacion ?? null,
-        entidad_sede ?? null,
-        ciudad_ubicacion ?? null,
-        modalidad || null,
-        fecha_inicio || null,
-        fecha_fin || null,
-        url_externa || null,
-        nextPdfUrl,
-        nextPdfName,
-        estado || null,
-        req.user.id_usuario,
-        Number(id),
-      ]
+    const updatedItem = await trayectoriaModel.updateTrayectoriaById(
+      Number(id),
+      {
+        id_categoria: id_categoria ? Number(id_categoria) : null,
+        titulo: titulo ? String(titulo).trim() : null,
+        resumen: resumen ? String(resumen).trim() : null,
+        descripcion: descripcion ?? null,
+        rol_participacion: rol_participacion ?? null,
+        entidad_sede: entidad_sede ?? null,
+        ciudad_ubicacion: ciudad_ubicacion ?? null,
+        modalidad: modalidad || null,
+        fecha_inicio: fecha_inicio || null,
+        fecha_fin: fecha_fin || null,
+        url_externa: url_externa || null,
+        url_pdf: nextPdfUrl,
+        nombre_pdf: nextPdfName,
+        estado: estado || null,
+        actualizado_por: req.user.id_usuario,
+      },
+      client
     );
 
-    // Eliminar todas las fotos si se pidió explícitamente (compatibilidad anterior)
     if (eliminar_foto === 'true') {
-      const oldFotos = await client.query(
-        `SELECT f.id_foto, f.url_foto
-         FROM trayectoria_foto tf
-         JOIN fotos f ON f.id_foto = tf.id_foto
-         WHERE tf.id_trayectoria = $1`,
-        [Number(id)]
-      );
-      await client.query('DELETE FROM trayectoria_foto WHERE id_trayectoria = $1', [Number(id)]);
-      for (const f of oldFotos.rows) {
-        await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
+      const oldFotos = await trayectoriaModel.findTrayectoriaFotos(Number(id), { client });
+      await trayectoriaModel.unlinkTrayectoriaFotos(Number(id), { client });
+      for (const f of oldFotos) {
+        await trayectoriaModel.deleteFotoById(f.id_foto, client);
         if (f.url_foto) urlsToDeleteAfterCommit.push(f.url_foto);
       }
     } else if (removePhotoIds.length > 0) {
-      // Eliminar fotos seleccionadas individualmente
-      const toRemove = await client.query(
-        `SELECT f.id_foto, f.url_foto
-         FROM trayectoria_foto tf
-         JOIN fotos f ON f.id_foto = tf.id_foto
-         WHERE tf.id_trayectoria = $1 AND f.id_foto = ANY($2::int[])`,
-        [Number(id), removePhotoIds]
-      );
-      await client.query(
-        `DELETE FROM trayectoria_foto
-         WHERE id_trayectoria = $1 AND id_foto = ANY($2::int[])`,
-        [Number(id), removePhotoIds]
-      );
-      for (const f of toRemove.rows) {
-        await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
+      const toRemove = await trayectoriaModel.findTrayectoriaFotos(Number(id), {
+        ids: removePhotoIds,
+        client,
+      });
+      await trayectoriaModel.unlinkTrayectoriaFotos(Number(id), {
+        ids: removePhotoIds,
+        client,
+      });
+      for (const f of toRemove) {
+        await trayectoriaModel.deleteFotoById(f.id_foto, client);
         if (f.url_foto) urlsToDeleteAfterCommit.push(f.url_foto);
       }
     }
 
-    // Agregar nuevas imágenes subidas conservando el orden
     const insertedNewFotoIds = [];
     if (uploadedImages.length > 0) {
-      const currentMeta = await client.query(
-        `SELECT COALESCE(MAX(tf.orden), -1) AS max_orden,
-                BOOL_OR(f.is_portada) AS has_portada
-         FROM trayectoria_foto tf
-         JOIN fotos f ON f.id_foto = tf.id_foto
-         WHERE tf.id_trayectoria = $1`,
-        [Number(id)]
-      );
-      let nextOrden = Number(currentMeta.rows[0]?.max_orden ?? -1) + 1;
-      let hasPortada = Boolean(currentMeta.rows[0]?.has_portada);
+      const currentMeta = await trayectoriaModel.getTrayectoriaPhotoMeta(Number(id), client);
+      let nextOrden = Number(currentMeta?.max_orden ?? -1) + 1;
+      let hasPortada = Boolean(currentMeta?.has_portada);
 
       for (const file of uploadedImages) {
         const savedImg = await saveImageFile({
@@ -497,23 +342,19 @@ async function updateTrayectoria(req, res) {
           index: nextOrden,
         });
         uploadedUrls.push(savedImg.url);
-        const fotoRes = await client.query(
-          `INSERT INTO fotos (url_foto, alt_text, is_portada)
-           VALUES ($1, $2, $3) RETURNING id_foto`,
-          [savedImg.url, rows[0].titulo, !hasPortada]
+        const idFoto = await trayectoriaModel.insertFoto(
+          savedImg.url,
+          updatedItem.titulo,
+          !hasPortada,
+          client
         );
-        insertedNewFotoIds.push(fotoRes.rows[0].id_foto);
+        insertedNewFotoIds.push(idFoto);
         hasPortada = true;
-        await client.query(
-          `INSERT INTO trayectoria_foto (id_trayectoria, id_foto, orden)
-           VALUES ($1, $2, $3)`,
-          [Number(id), fotoRes.rows[0].id_foto, nextOrden]
-        );
+        await trayectoriaModel.linkTrayectoriaFoto(Number(id), idFoto, nextOrden, client);
         nextOrden += 1;
       }
     }
 
-    // Aplicar foto de portada seleccionada explícitamente (existente o recién subida)
     let desiredCoverId = null;
     if (portada_nueva_index !== undefined && portada_nueva_index !== '') {
       const idx = Number(portada_nueva_index);
@@ -523,47 +364,16 @@ async function updateTrayectoria(req, res) {
     } else if (portada_foto_id !== undefined && portada_foto_id !== '') {
       const pid = Number(portada_foto_id);
       if (Number.isInteger(pid) && pid > 0) {
-        const checkCover = await client.query(
-          `SELECT id_foto FROM trayectoria_foto WHERE id_trayectoria = $1 AND id_foto = $2`,
-          [Number(id), pid]
-        );
-        if (checkCover.rows.length > 0) {
-          desiredCoverId = pid;
-        }
+        const exists = await trayectoriaModel.hasTrayectoriaFoto(Number(id), pid, client);
+        if (exists) desiredCoverId = pid;
       }
     }
 
     if (desiredCoverId) {
-      await client.query(
-        `UPDATE fotos
-         SET is_portada = FALSE
-         WHERE id_foto IN (SELECT id_foto FROM trayectoria_foto WHERE id_trayectoria = $1)`,
-        [Number(id)]
-      );
-      await client.query(`UPDATE fotos SET is_portada = TRUE WHERE id_foto = $1`, [
-        desiredCoverId,
-      ]);
+      await trayectoriaModel.setTrayectoriaCoverFoto(Number(id), desiredCoverId, client);
     }
 
-    // Asegurar que exista portada si quedan fotos
-    await client.query(
-      `UPDATE fotos
-       SET is_portada = TRUE
-       WHERE id_foto = (
-         SELECT tf.id_foto
-         FROM trayectoria_foto tf
-         WHERE tf.id_trayectoria = $1
-         ORDER BY tf.orden ASC
-         LIMIT 1
-       )
-       AND NOT EXISTS (
-         SELECT 1
-         FROM trayectoria_foto tf2
-         JOIN fotos f2 ON f2.id_foto = tf2.id_foto
-         WHERE tf2.id_trayectoria = $1 AND f2.is_portada = TRUE
-       )`,
-      [Number(id)]
-    );
+    await trayectoriaModel.ensureTrayectoriaHasCover(Number(id), client);
 
     await client.query('COMMIT');
 
@@ -580,7 +390,7 @@ async function updateTrayectoria(req, res) {
       detalle: { accion: 'ACTUALIZAR', id_trayectoria: Number(id), usuario: req.user.id_usuario },
     });
 
-    return res.json({ message: 'Actividad actualizada correctamente.', actividad: rows[0] });
+    return res.json({ message: 'Actividad actualizada correctamente.', actividad: updatedItem });
   } catch (err) {
     await client.query('ROLLBACK');
     await Promise.all(uploadedUrls.map((url) => deleteStoredFile(url)));
@@ -593,43 +403,29 @@ async function updateTrayectoria(req, res) {
 
 async function deleteTrayectoria(req, res) {
   const { id } = req.params;
-  await ensureTrayectoriaMediaColumns();
+  await trayectoriaModel.ensureTrayectoriaMediaColumns();
   const client = await getClient();
   try {
     await client.query('BEGIN');
 
-    const itemRes = await client.query(
-      'SELECT url_pdf FROM trayectoria WHERE id_trayectoria = $1',
-      [Number(id)]
-    );
-
-    const fotosRes = await client.query(
-      `SELECT f.id_foto, f.url_foto
-       FROM trayectoria_foto tf
-       JOIN fotos f ON f.id_foto = tf.id_foto
-       WHERE tf.id_trayectoria = $1`,
-      [Number(id)]
-    );
-
-    const { rowCount } = await client.query(
-      'DELETE FROM trayectoria WHERE id_trayectoria = $1',
-      [Number(id)]
-    );
+    const item = await trayectoriaModel.findTrayectoriaBasicById(Number(id), client);
+    const fotos = await trayectoriaModel.findTrayectoriaFotos(Number(id), { client });
+    const rowCount = await trayectoriaModel.deleteTrayectoriaById(Number(id), client);
 
     if (rowCount === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Actividad no encontrada.' });
     }
 
-    for (const f of fotosRes.rows) {
-      await client.query('DELETE FROM fotos WHERE id_foto = $1', [f.id_foto]);
+    for (const f of fotos) {
+      await trayectoriaModel.deleteFotoById(f.id_foto, client);
     }
 
     await client.query('COMMIT');
 
-    const urlsToDelete = fotosRes.rows.map((f) => f.url_foto).filter(Boolean);
-    if (itemRes.rows[0]?.url_pdf) {
-      urlsToDelete.push(itemRes.rows[0].url_pdf);
+    const urlsToDelete = fotos.map((f) => f.url_foto).filter(Boolean);
+    if (item?.url_pdf) {
+      urlsToDelete.push(item.url_pdf);
     }
     await Promise.all(urlsToDelete.map((url) => deleteStoredFile(url)));
 
